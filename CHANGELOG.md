@@ -1,3 +1,12 @@
+## [0.23.11](https://github.com/j-fischer/rflib-plugin/compare/0.23.10...0.23.11) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** bump prettier-plugin-apex from 2.3.0 to 2.4.0 ([#302](https://github.com/j-fischer/rflib-plugin/issues/302)) ([7f9d8b5](https://github.com/j-fischer/rflib-plugin/commit/7f9d8b5305d81d33eccba9e88817ac5338d40ab3))
+
+
+
 ## [0.23.10](https://github.com/j-fischer/rflib-plugin/compare/0.23.9...0.23.10) (2026-11-23)
 
 
