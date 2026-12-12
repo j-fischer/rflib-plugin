@@ -94,7 +94,9 @@ export default class RflibAuditAccesslogSync extends SfCommand<RflibAuditAccessl
     const counts = `${summary.new} new, ${summary.changed} changed, ${summary.unchanged} unchanged, ${summary.deleted} to delete`;
     const skipped = summary.skipped > 0 ? `, ${summary.skipped} maintained by hand` : '';
     const outcome = result.written ? 'Files written.' : 'No files written.';
-    this.log(`\nSummary: ${counts}${skipped}. ${result.pages.length === 0 ? 'No record page holds the access log component. ' : ''}${outcome}`);
+    this.log(
+      `\nSummary: ${counts}${skipped}. ${result.pages.length === 0 ? 'No record page holds the access log component. ' : ''}${outcome}`
+    );
 
     if (flags.check && changes) {
       throw new SfError(messages.getMessage('error.outOfSync'), 'AccessLogConfigOutOfSync', [], 1);

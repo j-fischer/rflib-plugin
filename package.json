@@ -104,6 +104,17 @@
           },
           "packages": {
             "description": "Commands to check and upgrade the RFLIB packages installed in a Salesforce org"
+          },
+          "audit": {
+            "description": "Commands for RFLIB-GOV, the governance extension that audits record access",
+            "subtopics": {
+              "accesslog": {
+                "description": "Commands related to the RFLIB-GOV access log config of record pages"
+              },
+              "soql": {
+                "description": "Commands related to auditing the queries behind custom LWCs"
+              }
+            }
           }
         }
       }

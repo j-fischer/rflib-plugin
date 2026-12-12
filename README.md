@@ -12,6 +12,7 @@ Plugin for Salesforce CLI to help with the adoption of [RFLIB](https://github.co
 - Automatically instruments Salesforce Flows with RFLIB logging actions
 - Debug commands that read RFLIB log archives, application events, and logger settings, and tune logger settings — useful as a tool surface for AI agents driving a debugging session
 - Checks the RFLIB packages installed in an org against the latest versions in the RFLIB repository and installs the upgrades you confirm
+- Audit commands for RFLIB-GOV, the governance extension: build the record access log config from record pages, and find the queries behind custom LWCs that are not audited
 
 ## Installation
 
@@ -469,6 +470,79 @@ sf rflib packages upgrade --target-org myOrg --no-prompt --wait 60
 - `--wait (-w)`: Minutes to wait for each installation to complete (default 30)
 
 ---
+
+## RFLIB Audit Commands
+
+These commands support RFLIB-GOV, the governance extension that logs which records a user viewed or queried.
+
+### `sf rflib audit accesslog sync`
+
+Builds the access log config (`rflib_Access_Log_Page` and `rflib_Access_Log_Related` custom metadata records) from the record pages that hold the RFLIB-GOV access log component (`rflibAccessLogContainer`). Single and dynamic related lists become Child entries, with a dynamic list's filters, sort order and row count as conditions, sort and limit. Related record components become Parent entries.
+
+```bash
+# Show what would change, without writing files
+sf rflib audit accesslog sync --sourcepath force-app --dryrun
+
+# Sync the config, and look up standard relationships in an org
+sf rflib audit accesslog sync --sourcepath force-app --target-org myOrg
+
+# Sync only the pages staged in git, for example in a pre-commit hook
+sf rflib audit accesslog sync --pages force-app/main/default/flexipages/Case_Record_Page.flexipage-meta.xml
+
+# Fail a CI build when the config is out of date
+sf rflib audit accesslog sync --sourcepath force-app --check
+```
+
+Example output:
+
+```
+config Case_Record_Page for page Case_Record_Page
+  NEW        Case_Record_Page_Milestones   Milestone__c via Case__c, 2 conditions, sorted by Due_Date__c DESC, limit 10
+  UNCHANGED  Case_Record_Page_AccountId    parent Account via Case.AccountId
+  DELETE     Case_Record_Page_Solutions    no longer on the page
+  BY HAND    force_relatedListContainer: its related lists come from the page layout; add entries by hand
+```
+
+#### Command Options
+
+- `--sourcepath (-s)`: Root folder for FlexiPages, object metadata and config records (default: current folder)
+- `--pages (-p)`: Limit the run to these FlexiPage files; a listed file that no longer exists means the page was deleted
+- `--exclude (-e)`: Skip pages that match a glob pattern
+- `--dryrun (-d)`: Print what would change, and write nothing
+- `--check`: Write nothing, and exit with code 1 when anything would change
+- `--target-org (-o)`: Org for describe calls on relationships that are not in source, such as Account to Contacts
+- `--include-field-lookups`: Also log lookup fields in field sections (Dynamic Forms) as parent access
+- `--verbose (-v)`: Show the file of every record
+
+Records with `Managed_By_Sync__c` off are never changed or deleted, and only records for the pages in scope can be deleted. Components the command cannot resolve, such as custom components, the layout-driven Related Lists component and filters with relative dates, are listed as `BY HAND`. Deploy the written files with your usual deploy command.
+
+### `sf rflib audit soql scan`
+
+Finds the Apex methods that custom LWCs call (`@salesforce/apex/Class.method`), follows the methods of the same class they call one level deep, and sorts every query into AUDITED (`rflib_GovSOQL`), BUILDER (`rflib_SOQL`), INLINE (`[SELECT ...]`) or DYNAMIC (`Database.query`). With `--fix`, builder queries are swapped to `rflib_GovSOQL` and their local variables retyped to `rflib_SOQL.Queryable`. Inline and dynamic queries are reported only.
+
+```bash
+# Report the queries behind custom LWCs
+sf rflib audit soql scan --sourcepath force-app
+
+# Swap builder queries to the audited wrapper
+sf rflib audit soql scan --sourcepath force-app --fix
+
+# Show suggested builder versions of simple inline queries
+sf rflib audit soql scan --sourcepath force-app --verbose
+
+# Fail a CI build when an unaudited query is found
+sf rflib audit soql scan --sourcepath force-app --check
+```
+
+#### Command Options
+
+- `--sourcepath (-s)`: Root folder of the LWC and Apex source (default: current folder)
+- `--exclude (-e)`: Skip files that match a glob pattern
+- `--fix`: Swap builder queries to `rflib_GovSOQL` in place
+- `--check`: Exit with code 1 when any unaudited query is found
+- `--verbose (-v)`: Show helper methods, suggested builder versions and the methods followed
+
+RFLIB's own classes are skipped. Aura, Visualforce, flows, and Apex reached only from triggers, batch jobs or other classes are not scanned; calls into other project classes are listed as not followed.
 
 ## Contributing
 
