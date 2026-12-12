@@ -1,3 +1,12 @@
+## [0.23.15](https://github.com/j-fischer/rflib-plugin/compare/0.23.14...0.23.15) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** bump ws from 8.21.0 to 8.23.2 ([#308](https://github.com/j-fischer/rflib-plugin/issues/308)) ([cd99672](https://github.com/j-fischer/rflib-plugin/commit/cd9967257bf9390731ad0f86699321e3a5024b98))
+
+
+
 ## [0.23.14](https://github.com/j-fischer/rflib-plugin/compare/0.23.13...0.23.14) (2026-12-12)
 
 
