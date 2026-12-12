@@ -1,3 +1,12 @@
+## [0.23.13](https://github.com/j-fischer/rflib-plugin/compare/0.23.12...0.23.13) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** bump cross-spawn from 7.0.6 to 7.1.2 ([#306](https://github.com/j-fischer/rflib-plugin/issues/306)) ([b49a425](https://github.com/j-fischer/rflib-plugin/commit/b49a4254279f3d9f4feeb7b9c3a1a83544b6da97))
+
+
+
 ## [0.23.12](https://github.com/j-fischer/rflib-plugin/compare/0.23.11...0.23.12) (2026-12-12)
 
 
