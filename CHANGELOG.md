@@ -1,3 +1,12 @@
+## [0.23.14](https://github.com/j-fischer/rflib-plugin/compare/0.23.13...0.23.14) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** bump websocket-driver from 0.7.5 to 0.8.3 ([#307](https://github.com/j-fischer/rflib-plugin/issues/307)) ([856c090](https://github.com/j-fischer/rflib-plugin/commit/856c090d1f54e266211a895366b309c901ab1b7b))
+
+
+
 ## [0.23.13](https://github.com/j-fischer/rflib-plugin/compare/0.23.12...0.23.13) (2026-12-12)
 
 
