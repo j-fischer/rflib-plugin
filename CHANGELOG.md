@@ -1,3 +1,12 @@
+## [0.23.12](https://github.com/j-fischer/rflib-plugin/compare/0.23.11...0.23.12) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** bump minimatch from 11.0.1 to 11.0.10 ([#303](https://github.com/j-fischer/rflib-plugin/issues/303)) ([c55e05a](https://github.com/j-fischer/rflib-plugin/commit/c55e05a2a432835c842e4de23febec25213bb75e))
+
+
+
 ## [0.23.11](https://github.com/j-fischer/rflib-plugin/compare/0.23.10...0.23.11) (2026-12-12)
 
 
