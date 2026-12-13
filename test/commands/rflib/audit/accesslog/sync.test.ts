@@ -1,4 +1,3 @@
-/* eslint-disable camelcase -- Salesforce API names */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -21,9 +20,9 @@ import {
 } from '../../../../../src/shared/accessLogSync.js';
 import { buildMockConnection } from '../../../../helpers/mockConnection.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const SAMPLE_DIR = path.join(__dirname, 'sample');
+const testFile = fileURLToPath(import.meta.url);
+const testDir = path.dirname(testFile);
+const SAMPLE_DIR = path.join(testDir, 'sample');
 
 const DESCRIBES: Record<string, unknown> = {
   Account: {

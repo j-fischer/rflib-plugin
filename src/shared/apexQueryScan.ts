@@ -343,36 +343,15 @@ const summarize = (methods: ScannedMethod[]): SoqlScanSummary => {
   };
 };
 
-/**
- * Finds the Apex methods that custom LWCs call, plus the methods of the same class they call,
- * and sorts every query in them. With fix, builder queries are swapped to the audited wrapper.
- */
-export async function scanLwcQueries(options: SoqlScanOptions): Promise<SoqlScanResult> {
-  const files = await listFiles(options.sourcepath, options.exclude);
-  const classFiles = new Map<string, string>();
-  for (const filePath of files) {
-    if (filePath.endsWith('.cls')) classFiles.set(path.basename(filePath, '.cls').toLowerCase(), filePath);
-  }
-  const projectClasses = new Set(classFiles.keys());
+const isLwcSource = (filePath: string): boolean => {
+  const parts = filePath.split(path.sep);
+  return (
+    filePath.endsWith('.js') && parts.includes('lwc') && !parts.includes('__tests__') && !filePath.endsWith('.test.js')
+  );
+};
 
-  const lwcFiles = files.filter((filePath) => {
-    const parts = filePath.split(path.sep);
-    return (
-      filePath.endsWith('.js') &&
-      parts.includes('lwc') &&
-      !parts.includes('__tests__') &&
-      !filePath.endsWith('.test.js')
-    );
-  });
-
-  const imports: ApexImport[] = [];
-  for (const filePath of lwcFiles) {
-    const component = path.basename(path.dirname(filePath));
-    // eslint-disable-next-line no-await-in-loop -- files are small and read in order
-    imports.push(...findApexImports(await fs.promises.readFile(filePath, 'utf8'), component));
-  }
-
-  // One entry per class method, with every component that calls it
+/** Groups the Apex imports into one entry per class method, with every component that calls it. */
+function groupByMethod(imports: ApexImport[]): Map<string, ScannedMethod> {
   const byMethod = new Map<string, ScannedMethod>();
   for (const entry of imports) {
     if (entry.className.toLowerCase().startsWith('rflib_')) continue;
@@ -388,72 +367,107 @@ export async function scanLwcQueries(options: SoqlScanOptions): Promise<SoqlScan
     if (!method.components.includes(entry.component)) method.components.push(entry.component);
     byMethod.set(key, method);
   }
+  return byMethod;
+}
 
-  const byClass = new Map<string, Array<{ method: ScannedMethod }>>();
+/** Returns the method's own ranges plus the same-class helpers it calls, and records what it followed. */
+function collectRanges(
+  method: ScannedMethod,
+  own: MethodRange[],
+  masked: string,
+  methods: Map<string, MethodRange[]>,
+  projectClasses: Set<string>
+): Array<{ methodName: string; range: MethodRange }> {
+  const ranges = own.map((range) => ({ methodName: range.name, range }));
+  for (const range of own) {
+    const calls = findCalls(masked, range, methods, projectClasses, method.className);
+    const helpers = calls.sameClass.flatMap((name) => methods.get(name) ?? []);
+    for (const helper of helpers) {
+      if (ranges.some((entry) => entry.range === helper)) continue;
+      ranges.push({ methodName: helper.name, range: helper });
+      if (!method.followed.includes(helper.name)) method.followed.push(helper.name);
+    }
+    for (const other of calls.otherClasses) {
+      if (!method.notFollowed.includes(other)) method.notFollowed.push(other);
+    }
+  }
+  return ranges;
+}
+
+/** Scans the methods of one class, applies the fixes when asked, and says whether the file changed. */
+async function scanClass(
+  filePath: string,
+  targets: ScannedMethod[],
+  projectClasses: Set<string>,
+  fix: boolean
+): Promise<boolean> {
+  const code = await fs.promises.readFile(filePath, 'utf8');
+  const masked = maskApex(code);
+  const methods = findMethods(masked);
+  const allEdits: Edit[] = [];
+  const scannedRanges = new Set<MethodRange>();
+
+  for (const method of targets) {
+    method.filePath = filePath;
+    const own = methods.get(method.methodName.toLowerCase());
+    if (!own) {
+      method.problem = 'method not found in the class';
+      continue;
+    }
+    const ranges = collectRanges(method, own, masked, methods, projectClasses);
+
+    // A helper shared by two scanned methods is edited once.
+    const unscanned = ranges.filter((entry) => !scannedRanges.has(entry.range));
+    ranges.forEach((entry) => scannedRanges.add(entry.range));
+    allEdits.push(...scanRanges(code, masked, method.className, unscanned, fix).edits);
+    method.queries = scanRanges(code, masked, method.className, ranges, false).queries.map((query) => ({
+      ...query,
+      fixed: fix && query.kind === 'BUILDER',
+    }));
+  }
+
+  if (allEdits.length === 0) return false;
+  const updated = applyEdits(code, allEdits);
+  if (updated === code) return false;
+  await fs.promises.writeFile(filePath, updated, 'utf8');
+  return true;
+}
+
+/**
+ * Finds the Apex methods that custom LWCs call, plus the methods of the same class they call,
+ * and sorts every query in them. With fix, builder queries are swapped to the audited wrapper.
+ */
+export async function scanLwcQueries(options: SoqlScanOptions): Promise<SoqlScanResult> {
+  const files = await listFiles(options.sourcepath, options.exclude);
+  const classFiles = new Map<string, string>();
+  for (const filePath of files) {
+    if (filePath.endsWith('.cls')) classFiles.set(path.basename(filePath, '.cls').toLowerCase(), filePath);
+  }
+  const projectClasses = new Set(classFiles.keys());
+
+  const imports: ApexImport[] = [];
+  for (const filePath of files.filter(isLwcSource)) {
+    const component = path.basename(path.dirname(filePath));
+    // eslint-disable-next-line no-await-in-loop -- files are small and read in order
+    imports.push(...findApexImports(await fs.promises.readFile(filePath, 'utf8'), component));
+  }
+
+  const byMethod = groupByMethod(imports);
+  const byClass = new Map<string, ScannedMethod[]>();
   for (const method of byMethod.values()) {
     const key = method.className.toLowerCase();
-    byClass.set(key, [...(byClass.get(key) ?? []), { method }]);
+    byClass.set(key, [...(byClass.get(key) ?? []), method]);
   }
 
   const modifiedFiles: string[] = [];
   for (const [classKey, targets] of byClass) {
     const filePath = classFiles.get(classKey);
     if (!filePath) {
-      for (const { method } of targets) method.problem = 'class not found in source';
+      for (const method of targets) method.problem = 'class not found in source';
       continue;
     }
     // eslint-disable-next-line no-await-in-loop -- classes are read and fixed one at a time
-    const code = await fs.promises.readFile(filePath, 'utf8');
-    const masked = maskApex(code);
-    const methods = findMethods(masked);
-    const allEdits: Edit[] = [];
-    const scannedRanges = new Set<MethodRange>();
-
-    for (const { method } of targets) {
-      method.filePath = filePath;
-      const own = methods.get(method.methodName.toLowerCase());
-      if (!own) {
-        method.problem = 'method not found in the class';
-        continue;
-      }
-      const ranges: Array<{ methodName: string; range: MethodRange }> = own.map((range) => ({
-        methodName: range.name,
-        range,
-      }));
-      for (const range of own) {
-        const calls = findCalls(masked, range, methods, projectClasses, method.className);
-        for (const name of calls.sameClass) {
-          for (const helper of methods.get(name) ?? []) {
-            if (!ranges.some((entry) => entry.range === helper)) {
-              ranges.push({ methodName: helper.name, range: helper });
-              if (!method.followed.includes(helper.name)) method.followed.push(helper.name);
-            }
-          }
-        }
-        for (const other of calls.otherClasses) {
-          if (!method.notFollowed.includes(other)) method.notFollowed.push(other);
-        }
-      }
-
-      // A helper shared by two scanned methods is edited once.
-      const unscanned = ranges.filter((entry) => !scannedRanges.has(entry.range));
-      ranges.forEach((entry) => scannedRanges.add(entry.range));
-      const fix = options.fix === true;
-      allEdits.push(...scanRanges(code, masked, method.className, unscanned, fix).edits);
-      method.queries = scanRanges(code, masked, method.className, ranges, false).queries.map((query) => ({
-        ...query,
-        fixed: fix && query.kind === 'BUILDER',
-      }));
-    }
-
-    if (allEdits.length > 0) {
-      const updated = applyEdits(code, allEdits);
-      if (updated !== code) {
-        // eslint-disable-next-line no-await-in-loop -- see above
-        await fs.promises.writeFile(filePath, updated, 'utf8');
-        modifiedFiles.push(filePath);
-      }
-    }
+    if (await scanClass(filePath, targets, projectClasses, options.fix === true)) modifiedFiles.push(filePath);
   }
 
   const methods = [...byMethod.values()].sort((a, b) =>

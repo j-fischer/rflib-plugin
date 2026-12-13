@@ -422,6 +422,10 @@ export class SchemaResolver {
     private readonly connection?: Connection
   ) {}
 
+  public get canDescribe(): boolean {
+    return this.connection !== undefined;
+  }
+
   public async childRelationship(
     parentObject: string,
     relationshipName: string
@@ -453,10 +457,6 @@ export class SchemaResolver {
     const describe = await this.describe(objectApiName);
     const field = describe?.fields?.find((entry) => entry.name.toLowerCase() === fieldApiName.toLowerCase());
     return field?.type === 'reference' && field.referenceTo?.length === 1 ? field.referenceTo[0] : undefined;
-  }
-
-  public get canDescribe(): boolean {
-    return this.connection !== undefined;
   }
 
   private describe(objectApiName: string): Promise<DescribeResult | undefined> {
@@ -492,6 +492,171 @@ const parseLimit = (value: string | undefined): number | undefined => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 };
 
+const visibilityNote = (component: FlexiPageComponent, label: string): string | undefined => {
+  if (!component.hasVisibilityRule) return undefined;
+  return component.name.endsWith(CONTAINER_COMPONENT)
+    ? `${label} has a visibility rule; page views are logged only when it shows`
+    : `${label} has a visibility rule; its records are logged whether or not it shows`;
+};
+
+/** Turns a related list component's filters, sort and row count into access log conditions. */
+function relatedListSpec(component: FlexiPageComponent): { spec: AccessLogConditions } | { reason: string } {
+  if (component.name !== DYNAMIC_RELATED_LIST) {
+    const rows = parseLimit(component.properties.get('rowsToDisplay'));
+    return { spec: rows === undefined ? {} : { limit: rows } };
+  }
+
+  const spec: AccessLogConditions = {};
+  const filters = component.listProperties.get('adminFilters') ?? [];
+  if (filters.length > 0) {
+    const converted = convertAdminFilters(filters);
+    if ('reason' in converted) return { reason: converted.reason };
+    spec.conditions = converted.conditions;
+  }
+  const sortField = component.properties.get('sortFieldAlias');
+  if (sortField && sortField !== '__DEFAULT__') {
+    const direction = component.properties.get('sortFieldOrder') === 'Descending' ? 'DESC' : 'ASC';
+    spec.orderBy = [{ field: stripFieldPrefix(sortField), direction }];
+  }
+  const limit = parseLimit(component.properties.get('maxRecordsToDisplay'));
+  if (limit !== undefined) spec.limit = limit;
+  return { spec };
+}
+
+/** Collects the related entries, unresolved parts and notes of one record page. */
+class DesiredPageBuilder {
+  public readonly related: DesiredRelated[] = [];
+  public readonly unresolved: string[] = [];
+  public readonly notes: string[] = [];
+  private readonly usedKeys = new Map<string, number>();
+  private readonly usedNames = new Set<string>();
+  private readonly page: ParsedFlexiPage;
+  private readonly resolver: SchemaResolver;
+  private readonly objectApiName: string;
+  private readonly configName: string;
+
+  public constructor(page: ParsedFlexiPage, resolver: SchemaResolver, objectApiName: string, configName: string) {
+    this.page = page;
+    this.resolver = resolver;
+    this.objectApiName = objectApiName;
+    this.configName = configName;
+  }
+
+  private get lookupHint(): string {
+    return this.resolver.canDescribe ? ' or the org' : '; add --target-org to look it up';
+  }
+
+  /** Adds what one component on the page needs. */
+  public async addComponent(component: FlexiPageComponent): Promise<void> {
+    const label = component.identifier ?? component.name;
+    const note = visibilityNote(component, label);
+    if (note) this.notes.push(note);
+
+    if (component.name === SINGLE_RELATED_LIST || component.name === DYNAMIC_RELATED_LIST) {
+      await this.addRelatedList(component, label);
+    } else if (RELATED_RECORD_COMPONENTS.has(component.name)) {
+      const lookup = component.properties.get('lookupFieldName');
+      if (lookup) await this.addParent(lookup, label);
+    } else if (component.name === LAYOUT_RELATED_LISTS) {
+      this.unresolved.push(`${label}: its related lists come from the page layout; add entries by hand`);
+    } else if (!component.name.includes(':') && component.name !== CONTAINER_COMPONENT) {
+      this.unresolved.push(
+        `${label}: custom component ${component.name}; add entries by hand if it shows related records`
+      );
+    }
+  }
+
+  /** Adds a Parent entry for every lookup field shown on the page. */
+  public async addFieldLookups(): Promise<void> {
+    for (const fieldItem of this.page.fieldItems) {
+      const fieldName = stripFieldPrefix(fieldItem);
+      // eslint-disable-next-line no-await-in-loop -- fields resolve in page order
+      if (fieldName && (await this.resolver.lookupTarget(this.objectApiName, fieldName))) {
+        // eslint-disable-next-line no-await-in-loop -- fields resolve in page order
+        await this.addParent(fieldName, 'field');
+      }
+    }
+  }
+
+  private async addRelatedList(component: FlexiPageComponent, label: string): Promise<void> {
+    const relationshipName = component.properties.get('relatedListApiName');
+    if (!relationshipName) {
+      this.unresolved.push(`${label}: no related list name`);
+      return;
+    }
+    const relationship = await this.resolver.childRelationship(this.objectApiName, relationshipName);
+    if (!relationship) {
+      this.unresolved.push(`${label} ${relationshipName}: relationship not found in source${this.lookupHint}`);
+      return;
+    }
+    const result = relatedListSpec(component);
+    if ('reason' in result) {
+      this.unresolved.push(`${label} ${relationshipName}: ${result.reason}`);
+      return;
+    }
+
+    const spec = result.spec;
+    this.add(
+      {
+        relationType: 'Child',
+        objectApiName: relationship.childObject,
+        lookupField: relationship.field,
+        conditions: Object.keys(spec).length > 0 ? JSON.stringify(spec) : undefined,
+        detail: `${relationship.childObject} via ${relationship.field}, ${describeConditions(spec)}`,
+      },
+      relationshipName
+    );
+  }
+
+  private async addParent(fieldReference: string, origin: string): Promise<void> {
+    const fieldName = stripFieldPrefix(fieldReference);
+    if (!fieldName || fieldName.toLowerCase() === 'id' || this.hasParent(fieldName)) return;
+    const target = await this.resolver.lookupTarget(this.objectApiName, fieldName);
+    if (!target) {
+      this.unresolved.push(`${origin} ${fieldName}: not a lookup in source${this.lookupHint}`);
+      return;
+    }
+    this.add(
+      {
+        relationType: 'Parent',
+        objectApiName: target,
+        lookupField: fieldName,
+        detail: `parent ${target} via ${this.objectApiName}.${fieldName}`,
+      },
+      fieldName
+    );
+  }
+
+  private hasParent(fieldName: string): boolean {
+    return this.related.some(
+      (entry) => entry.relationType === 'Parent' && entry.lookupField.toLowerCase() === fieldName.toLowerCase()
+    );
+  }
+
+  private add(
+    entry: Omit<DesiredRelated, 'sourceKey' | 'developerName' | 'label' | 'sortOrder'>,
+    keyPart: string
+  ): void {
+    const baseKey = `${this.page.name}|${entry.relationType.toLowerCase()}|${keyPart}`;
+    const seen = (this.usedKeys.get(baseKey) ?? 0) + 1;
+    this.usedKeys.set(baseKey, seen);
+    const sourceKey = seen === 1 ? baseKey : `${baseKey}#${seen}`;
+
+    let developerName = toDeveloperName(`${this.configName}_${keyPart}${seen === 1 ? '' : `_${seen}`}`);
+    for (let n = 2; this.usedNames.has(developerName.toLowerCase()); n++) {
+      developerName = toDeveloperName(`${this.configName}_${keyPart}_${n}`);
+    }
+    this.usedNames.add(developerName.toLowerCase());
+    this.related.push({
+      ...entry,
+      sourceKey,
+      developerName,
+      label: toLabel(developerName),
+      sortOrder: this.related.length + 1,
+    });
+  }
+}
+
 /** Works out the config a record page should have, from the components on it. */
 export async function buildDesiredPage(
   page: ParsedFlexiPage,
@@ -501,160 +666,22 @@ export async function buildDesiredPage(
   const objectApiName = page.sobjectType ?? '';
   const container = page.components.find((component) => component.name.endsWith(CONTAINER_COMPONENT));
   const configName = toDeveloperName(container?.properties.get('configName') ?? page.name);
-  const unresolved: string[] = [];
-  const notes: string[] = [];
-  const related: DesiredRelated[] = [];
-  const usedKeys = new Map<string, number>();
-  const usedNames = new Set<string>();
-
-  const add = (
-    entry: Omit<DesiredRelated, 'sourceKey' | 'developerName' | 'label' | 'sortOrder'>,
-    keyPart: string
-  ): void => {
-    const baseKey = `${page.name}|${entry.relationType.toLowerCase()}|${keyPart}`;
-    const seen = (usedKeys.get(baseKey) ?? 0) + 1;
-    usedKeys.set(baseKey, seen);
-    const sourceKey = seen === 1 ? baseKey : `${baseKey}#${seen}`;
-
-    let developerName = toDeveloperName(`${configName}_${keyPart}${seen === 1 ? '' : `_${seen}`}`);
-    for (let n = 2; usedNames.has(developerName.toLowerCase()); n++) {
-      developerName = toDeveloperName(`${configName}_${keyPart}_${n}`);
-    }
-    usedNames.add(developerName.toLowerCase());
-    related.push({ ...entry, sourceKey, developerName, label: toLabel(developerName), sortOrder: related.length + 1 });
-  };
-
-  const addParent = async (fieldReference: string, origin: string): Promise<void> => {
-    const fieldName = stripFieldPrefix(fieldReference);
-    if (!fieldName || fieldName.toLowerCase() === 'id') return;
-    if (
-      related.some(
-        (entry) => entry.relationType === 'Parent' && entry.lookupField.toLowerCase() === fieldName.toLowerCase()
-      )
-    ) {
-      return;
-    }
-    const target = await resolver.lookupTarget(objectApiName, fieldName);
-    if (!target) {
-      unresolved.push(
-        `${origin} ${fieldName}: not a lookup in source${resolver.canDescribe ? ' or the org' : '; add --target-org to look it up'}`
-      );
-      return;
-    }
-    add(
-      {
-        relationType: 'Parent',
-        objectApiName: target,
-        lookupField: fieldName,
-        detail: `parent ${target} via ${objectApiName}.${fieldName}`,
-      },
-      fieldName
-    );
-  };
+  const builder = new DesiredPageBuilder(page, resolver, objectApiName, configName);
 
   for (const component of page.components) {
-    const label = component.identifier ?? component.name;
-    if (component.hasVisibilityRule) {
-      notes.push(
-        component.name.endsWith(CONTAINER_COMPONENT)
-          ? `${label} has a visibility rule; page views are logged only when it shows`
-          : `${label} has a visibility rule; its records are logged whether or not it shows`
-      );
-    }
-
-    if (component.name === SINGLE_RELATED_LIST || component.name === DYNAMIC_RELATED_LIST) {
-      const relationshipName = component.properties.get('relatedListApiName');
-      if (!relationshipName) {
-        unresolved.push(`${label}: no related list name`);
-        continue;
-      }
-      // eslint-disable-next-line no-await-in-loop -- components resolve in page order
-      const relationship = await resolver.childRelationship(objectApiName, relationshipName);
-      if (!relationship) {
-        unresolved.push(
-          `${label} ${relationshipName}: relationship not found in source${resolver.canDescribe ? ' or the org' : '; add --target-org to look it up'}`
-        );
-        continue;
-      }
-
-      const spec: AccessLogConditions = {};
-      if (component.name === DYNAMIC_RELATED_LIST) {
-        const filters = component.listProperties.get('adminFilters') ?? [];
-        if (filters.length > 0) {
-          const converted = convertAdminFilters(filters);
-          if ('reason' in converted) {
-            unresolved.push(`${label} ${relationshipName}: ${converted.reason}`);
-            continue;
-          }
-          spec.conditions = converted.conditions;
-        }
-        const sortField = component.properties.get('sortFieldAlias');
-        if (sortField && sortField !== '__DEFAULT__') {
-          spec.orderBy = [
-            {
-              field: stripFieldPrefix(sortField),
-              direction: component.properties.get('sortFieldOrder') === 'Descending' ? 'DESC' : 'ASC',
-            },
-          ];
-        }
-        spec.limit = parseLimit(component.properties.get('maxRecordsToDisplay'));
-      } else {
-        spec.limit = parseLimit(component.properties.get('rowsToDisplay'));
-      }
-      if (spec.limit === undefined) delete spec.limit;
-
-      const conditions = Object.keys(spec).length > 0 ? JSON.stringify(spec) : undefined;
-      add(
-        {
-          relationType: 'Child',
-          objectApiName: relationship.childObject,
-          lookupField: relationship.field,
-          conditions,
-          detail: `${relationship.childObject} via ${relationship.field}, ${describeConditions(spec)}`,
-        },
-        relationshipName
-      );
-      continue;
-    }
-
-    if (RELATED_RECORD_COMPONENTS.has(component.name)) {
-      const lookup = component.properties.get('lookupFieldName');
-      if (lookup) {
-        // eslint-disable-next-line no-await-in-loop -- components resolve in page order
-        await addParent(lookup, label);
-      }
-      continue;
-    }
-
-    if (component.name === LAYOUT_RELATED_LISTS) {
-      unresolved.push(`${label}: its related lists come from the page layout; add entries by hand`);
-      continue;
-    }
-
-    if (!component.name.includes(':') && component.name !== CONTAINER_COMPONENT) {
-      unresolved.push(`${label}: custom component ${component.name}; add entries by hand if it shows related records`);
-    }
+    // eslint-disable-next-line no-await-in-loop -- components resolve in page order
+    await builder.addComponent(component);
   }
-
-  if (options.includeFieldLookups) {
-    for (const fieldItem of page.fieldItems) {
-      const fieldName = stripFieldPrefix(fieldItem);
-      // eslint-disable-next-line no-await-in-loop -- fields resolve in page order
-      if (fieldName && (await resolver.lookupTarget(objectApiName, fieldName))) {
-        // eslint-disable-next-line no-await-in-loop -- fields resolve in page order
-        await addParent(fieldName, 'field');
-      }
-    }
-  }
+  if (options.includeFieldLookups) await builder.addFieldLookups();
 
   return {
     flexiPage: page.name,
     configName,
     label: toLabel(container?.properties.get('configName') ?? page.masterLabel ?? page.name),
     objectApiName,
-    related,
-    unresolved,
-    notes,
+    related: builder.related,
+    unresolved: builder.unresolved,
+    notes: builder.notes,
   };
 }
 
@@ -717,18 +744,13 @@ const cloneRecord = (record: CmdtRecord): CmdtRecord => ({
 const cmdtPath = (dir: string, type: string, developerName: string): string =>
   path.join(dir, `${type}.${developerName}${CMDT_SUFFIX}`);
 
-/**
- * Compares the config a page needs with the existing records, and returns the actions to take.
- * Records whose Managed_By_Sync__c is off are never changed or deleted.
- */
-export function planPage(desired: DesiredPage, existing: CmdtRecord[], outputDir: string): PageSyncResult {
-  const actions: SyncAction[] = [];
-  const pageRecords = existing.filter((record) => record.type === PAGE_TYPE);
-  const pageRecord =
-    pageRecords.find((record) => record.developerName.toLowerCase() === desired.configName.toLowerCase()) ??
-    pageRecords.find((record) => getValue(record, 'Source_FlexiPage__c') === desired.flexiPage);
-  const configName = pageRecord?.developerName ?? desired.configName;
-
+/** Plans the page record itself: new, unchanged, changed, or skipped when maintained by hand. */
+function planPageRecord(
+  desired: DesiredPage,
+  pageRecord: CmdtRecord | undefined,
+  configName: string,
+  outputDir: string
+): SyncAction {
   if (!pageRecord) {
     const record: CmdtRecord = {
       type: PAGE_TYPE,
@@ -741,50 +763,141 @@ export function planPage(desired: DesiredPage, existing: CmdtRecord[], outputDir
     setValue(record, 'Is_Active__c', 'xsd:boolean', 'true');
     setValue(record, 'Source_FlexiPage__c', 'xsd:string', desired.flexiPage);
     setValue(record, 'Managed_By_Sync__c', 'xsd:boolean', 'true');
-    actions.push({
+    return {
       action: 'NEW',
       type: PAGE_TYPE,
       developerName: configName,
       detail: `config for ${desired.objectApiName} page ${desired.flexiPage}`,
       filePath: cmdtPath(outputDir, PAGE_TYPE, configName),
       content: renderCmdtRecord(record),
-    });
-  } else if (!isManaged(pageRecord)) {
-    actions.push({
+    };
+  }
+  if (!isManaged(pageRecord)) {
+    return {
       action: 'SKIPPED',
       type: PAGE_TYPE,
       developerName: configName,
       detail: 'maintained by hand',
       filePath: pageRecord.filePath ?? '',
-    });
-  } else {
-    const differences: string[] = [];
-    if (!sameText(getValue(pageRecord, 'Object_API_Name__c'), desired.objectApiName))
-      differences.push('Object_API_Name__c');
-    if (getValue(pageRecord, 'Source_FlexiPage__c') !== desired.flexiPage) differences.push('Source_FlexiPage__c');
-    const filePath = pageRecord.filePath ?? cmdtPath(outputDir, PAGE_TYPE, configName);
-    if (differences.length === 0) {
-      actions.push({
-        action: 'UNCHANGED',
-        type: PAGE_TYPE,
-        developerName: configName,
-        detail: `config for page ${desired.flexiPage}`,
-        filePath,
-      });
-    } else {
-      const record = cloneRecord(pageRecord);
-      setValue(record, 'Object_API_Name__c', 'xsd:string', desired.objectApiName);
-      setValue(record, 'Source_FlexiPage__c', 'xsd:string', desired.flexiPage);
-      actions.push({
-        action: 'CHANGED',
-        type: PAGE_TYPE,
-        developerName: configName,
-        detail: `${differences.join(', ')} changed`,
-        filePath,
-        content: renderCmdtRecord(record),
-      });
-    }
+    };
   }
+
+  const differences: string[] = [];
+  if (!sameText(getValue(pageRecord, 'Object_API_Name__c'), desired.objectApiName)) {
+    differences.push('Object_API_Name__c');
+  }
+  if (getValue(pageRecord, 'Source_FlexiPage__c') !== desired.flexiPage) differences.push('Source_FlexiPage__c');
+  const filePath = pageRecord.filePath ?? cmdtPath(outputDir, PAGE_TYPE, configName);
+  if (differences.length === 0) {
+    return {
+      action: 'UNCHANGED',
+      type: PAGE_TYPE,
+      developerName: configName,
+      detail: `config for page ${desired.flexiPage}`,
+      filePath,
+    };
+  }
+  const record = cloneRecord(pageRecord);
+  setValue(record, 'Object_API_Name__c', 'xsd:string', desired.objectApiName);
+  setValue(record, 'Source_FlexiPage__c', 'xsd:string', desired.flexiPage);
+  return {
+    action: 'CHANGED',
+    type: PAGE_TYPE,
+    developerName: configName,
+    detail: `${differences.join(', ')} changed`,
+    filePath,
+    content: renderCmdtRecord(record),
+  };
+}
+
+/** Finds the existing record for a related entry: by source key, then by name, then by what it points to. */
+function findRelatedMatch(
+  candidates: CmdtRecord[],
+  matched: Set<CmdtRecord>,
+  entry: DesiredRelated
+): CmdtRecord | undefined {
+  const open = candidates.filter((record) => !matched.has(record));
+  return (
+    open.find((record) => getValue(record, 'Source_Key__c') === entry.sourceKey) ??
+    open.find((record) => record.developerName.toLowerCase() === entry.developerName.toLowerCase()) ??
+    open.find(
+      (record) =>
+        getValue(record, 'Relation_Type__c') === entry.relationType &&
+        sameText(getValue(record, 'Lookup_Field__c'), entry.lookupField) &&
+        sameText(getValue(record, 'Object_API_Name__c'), entry.objectApiName)
+    )
+  );
+}
+
+/** Plans one related entry against its existing record, if any. */
+function planRelatedEntry(
+  entry: DesiredRelated,
+  match: CmdtRecord | undefined,
+  configName: string,
+  outputDir: string
+): SyncAction {
+  if (!match) {
+    const record: CmdtRecord = {
+      type: RELATED_TYPE,
+      developerName: entry.developerName,
+      label: entry.label,
+      protected: false,
+      values: [],
+    };
+    applyRelated(record, entry, configName);
+    return {
+      action: 'NEW',
+      type: RELATED_TYPE,
+      developerName: entry.developerName,
+      detail: entry.detail,
+      filePath: cmdtPath(outputDir, RELATED_TYPE, entry.developerName),
+      content: renderCmdtRecord(record),
+    };
+  }
+
+  const filePath = match.filePath ?? cmdtPath(outputDir, RELATED_TYPE, match.developerName);
+  if (!isManaged(match)) {
+    return {
+      action: 'SKIPPED',
+      type: RELATED_TYPE,
+      developerName: match.developerName,
+      detail: 'maintained by hand',
+      filePath,
+    };
+  }
+  const differences = relatedDifferences(match, entry, configName);
+  if (differences.length === 0) {
+    return {
+      action: 'UNCHANGED',
+      type: RELATED_TYPE,
+      developerName: match.developerName,
+      detail: entry.detail,
+      filePath,
+    };
+  }
+  const record = cloneRecord(match);
+  applyRelated(record, entry, configName);
+  return {
+    action: 'CHANGED',
+    type: RELATED_TYPE,
+    developerName: match.developerName,
+    detail: `${differences.join(', ')} changed; ${entry.detail}`,
+    filePath,
+    content: renderCmdtRecord(record),
+  };
+}
+
+/**
+ * Compares the config a page needs with the existing records, and returns the actions to take.
+ * Records whose Managed_By_Sync__c is off are never changed or deleted.
+ */
+export function planPage(desired: DesiredPage, existing: CmdtRecord[], outputDir: string): PageSyncResult {
+  const pageRecords = existing.filter((record) => record.type === PAGE_TYPE);
+  const pageRecord =
+    pageRecords.find((record) => record.developerName.toLowerCase() === desired.configName.toLowerCase()) ??
+    pageRecords.find((record) => getValue(record, 'Source_FlexiPage__c') === desired.flexiPage);
+  const configName = pageRecord?.developerName ?? desired.configName;
+  const actions: SyncAction[] = [planPageRecord(desired, pageRecord, configName, outputDir)];
 
   const relatedRecords = existing.filter(
     (record) =>
@@ -792,74 +905,10 @@ export function planPage(desired: DesiredPage, existing: CmdtRecord[], outputDir
       (getValue(record, 'Access_Log_Page__c') ?? '').toLowerCase() === configName.toLowerCase()
   );
   const matched = new Set<CmdtRecord>();
-
   for (const entry of desired.related) {
-    const match =
-      relatedRecords.find((record) => !matched.has(record) && getValue(record, 'Source_Key__c') === entry.sourceKey) ??
-      relatedRecords.find(
-        (record) => !matched.has(record) && record.developerName.toLowerCase() === entry.developerName.toLowerCase()
-      ) ??
-      relatedRecords.find(
-        (record) =>
-          !matched.has(record) &&
-          getValue(record, 'Relation_Type__c') === entry.relationType &&
-          sameText(getValue(record, 'Lookup_Field__c'), entry.lookupField) &&
-          sameText(getValue(record, 'Object_API_Name__c'), entry.objectApiName)
-      );
-
-    if (!match) {
-      const record: CmdtRecord = {
-        type: RELATED_TYPE,
-        developerName: entry.developerName,
-        label: entry.label,
-        protected: false,
-        values: [],
-      };
-      applyRelated(record, entry, configName);
-      actions.push({
-        action: 'NEW',
-        type: RELATED_TYPE,
-        developerName: entry.developerName,
-        detail: entry.detail,
-        filePath: cmdtPath(outputDir, RELATED_TYPE, entry.developerName),
-        content: renderCmdtRecord(record),
-      });
-      continue;
-    }
-
-    matched.add(match);
-    const filePath = match.filePath ?? cmdtPath(outputDir, RELATED_TYPE, match.developerName);
-    if (!isManaged(match)) {
-      actions.push({
-        action: 'SKIPPED',
-        type: RELATED_TYPE,
-        developerName: match.developerName,
-        detail: 'maintained by hand',
-        filePath,
-      });
-      continue;
-    }
-    const differences = relatedDifferences(match, entry, configName);
-    if (differences.length === 0) {
-      actions.push({
-        action: 'UNCHANGED',
-        type: RELATED_TYPE,
-        developerName: match.developerName,
-        detail: entry.detail,
-        filePath,
-      });
-    } else {
-      const record = cloneRecord(match);
-      applyRelated(record, entry, configName);
-      actions.push({
-        action: 'CHANGED',
-        type: RELATED_TYPE,
-        developerName: match.developerName,
-        detail: `${differences.join(', ')} changed; ${entry.detail}`,
-        filePath,
-        content: renderCmdtRecord(record),
-      });
-    }
+    const match = findRelatedMatch(relatedRecords, matched, entry);
+    if (match) matched.add(match);
+    actions.push(planRelatedEntry(entry, match, configName, outputDir));
   }
 
   for (const record of relatedRecords) {

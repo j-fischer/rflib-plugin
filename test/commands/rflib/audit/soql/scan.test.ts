@@ -15,9 +15,9 @@ import {
   suggestBuilder,
 } from '../../../../../src/shared/apexQueryScan.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const SAMPLE_DIR = path.join(__dirname, 'sample');
+const testFile = fileURLToPath(import.meta.url);
+const testDir = path.dirname(testFile);
+const SAMPLE_DIR = path.join(testDir, 'sample');
 const CLASSES = 'force-app/main/default/classes';
 
 describe('rflib audit soql scan', () => {
