@@ -10,6 +10,10 @@ on:
         description: github tag that needs to publish
         type: string
         required: true
+
+permissions:
+  contents: read
+
 jobs:
   getDistTag:
     outputs:
@@ -23,12 +27,65 @@ jobs:
           ref: ${{ github.event.release.tag_name || inputs.tag  }}
       - uses: salesforcecli/github-workflows/.github/actions/getPreReleaseTag@faf1269ce04ec5cde922dfcb0320391b58f3cb02
         id: distTag
-  npm:
-    uses: salesforcecli/github-workflows/.github/workflows/npmPublish.yml@faf1269ce04ec5cde922dfcb0320391b58f3cb02
-    needs: [getDistTag]
-    with:
-      tag: ${{ needs.getDistTag.outputs.tag || 'latest' }}
-      githubTag: ${{ github.event.release.tag_name || inputs.tag }}
 
-    secrets:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+  # Stages the release on npm instead of publishing it directly.
+  # A maintainer approves the staged version with 2FA, either in the
+  # "Staged Packages" tab on npmjs.com or with `npm stage approve <stage-id>`.
+  # See https://docs.npmjs.com/staged-publishing
+  #
+  # Authentication uses npm Trusted Publishing (OIDC), so no NPM_TOKEN secret is needed.
+  # The trusted publisher on npmjs.com must name this workflow file: onRelease.yml
+  # See https://docs.npmjs.com/trusted-publishers
+  npm-stage:
+    needs: [getDistTag]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # required for npm Trusted Publishing (OIDC)
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      GITHUB_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      NPM_DIST_TAG: ${{ needs.getDistTag.outputs.tag || 'latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.GITHUB_TAG }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: yarn
+
+      # Staged publishing needs npm >= 11.15.0 and Node >= 22.14.0
+      - name: Update npm
+        run: |
+          npm install -g npm@^11.15.0
+          echo "node $(node --version), npm $(npm --version)"
+
+      - name: Fail if version is already published
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "$VERSION" != "$GITHUB_TAG" ]; then
+            echo "::error::package.json version '$VERSION' does not match the release tag '$GITHUB_TAG'"
+            exit 1
+          fi
+          if [ -n "$(npm view "$NAME@$VERSION" version --silent 2>/dev/null)" ]; then
+            echo "::error::$NAME@$VERSION has already been published to npm"
+            exit 1
+          fi
+
+      - uses: salesforcecli/github-workflows/.github/actions/yarnInstallWithRetries@faf1269ce04ec5cde922dfcb0320391b58f3cb02
+
+      - run: yarn build
+
+      - name: Stage release on npm
+        run: npm stage publish --tag "$NPM_DIST_TAG" --access public
+
+      - name: Summary
+        run: |
+          {
+            echo "### Staged \`$(node -p "require('./package.json').name")@$GITHUB_TAG\` on npm (dist-tag \`$NPM_DIST_TAG\`)"
+            echo ""
+            echo "Approve it with 2FA in the **Staged Packages** tab on npmjs.com, or run \`npm stage list\` and \`npm stage approve <stage-id>\`."
+          } >> "$GITHUB_STEP_SUMMARY"
